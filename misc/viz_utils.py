@@ -7,7 +7,6 @@ import itertools
 import yaml
 import matplotlib.pyplot as plt
 from matplotlib import cm
-from scipy import interp
 
 from sklearn.metrics import roc_curve, auc, RocCurveDisplay
 
@@ -298,7 +297,7 @@ def get_vis(y, y_pred, mean_fp, name, ax, alpha=0.3, lw=1):
     roc_auc = auc(fp, tp)
     viz = RocCurveDisplay(fpr=fp, tpr=tp, roc_auc=roc_auc, estimator_name=name)
 
-    interp_tp = interp(mean_fp, fp, tp)
+    interp_tp = np.interp(mean_fp, fp, tp)
     interp_tp[0] = 0.0
 
     return fp, interp_tp, roc_auc
