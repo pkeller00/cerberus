@@ -271,7 +271,7 @@ class InferManager(base.InferManager):
                 type_map = pred_type_map_dict[tissue_code]
                 mkdir("%s/%s_mat/" % (save_root_dir, tissue_code.lower()))
 
-                mat_dict = {'inst_map': pred_inst, 'type': type_pred, 'id': inst_id}
+                mat_dict = {'inst_map': pred_inst, 'type': type_pred, 'id': inst_id, 'pred_inst_info_dict': pred_inst_info_dict}
                 if type_map is not None:
                     mat_dict['type_map'] = type_map
                     
