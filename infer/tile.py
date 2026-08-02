@@ -66,7 +66,7 @@ def _prepare_patching(img, input_size, output_size, output_overlap_size):
     padb = last_h + win_size - im_h
     padr = last_w + win_size - im_w
 
-    padded_img = np.lib.pad(img, ((padt, padb), (padl, padr), (0, 0)), "reflect")
+    padded_img = np.pad(img, ((padt, padb), (padl, padr), (0, 0)), "reflect")
 
     # generating subpatches index from orginal
     input_tl_y = np.arange(0, last_h, step_size, dtype=np.int32)
