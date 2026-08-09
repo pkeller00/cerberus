@@ -278,13 +278,16 @@ class InferManager(base.InferManager):
                 sio.savemat(
                     "%s/%s_mat/%s.mat" % (save_root_dir, tissue_code.lower(), base_name),
                     mat_dict,
+                    do_compression=True
                 )
             
             if pclass_map is not None:
                 mkdir("%s/pclass_mat/" % save_root_dir)
                 sio.savemat(
                     "%s/pclass_mat/%s.mat" % (save_root_dir, base_name),
-                    {"pclass": pclass_map})
+                    {"pclass": pclass_map},
+                    do_compression=True
+                )
             return
 
         proc_pool = None
