@@ -57,20 +57,16 @@ def _centroid_of(inst: dict) -> np.ndarray:
     return cnt.mean(axis=0)
 
 
-def load_dat(path: str) -> SlideOutput:
-    """Load the legacy joblib `.dat` dict output."""
-    import joblib
-
-    d = joblib.load(path)
-    out = SlideOutput(source=path)
-    if "proc_dimensions" in d:
+def _slideoutput_from_dict(d: dict, source: str) -> SlideOutput:
+    """Build a SlideOutput from a `.dat`-style dict (joblib or GeoParquet)."""
+    out = SlideOutput(source=source)
+    if d.get("proc_dimensions") is not None:
         out.proc_dimensions = np.asarray(d["proc_dimensions"])
     for cat in INSTANCE_CATEGORIES:
         if cat not in d:
             continue
-        insts = d[cat]
         centroids, contours, types = [], [], []
-        for inst in insts.values():
+        for inst in d[cat].values():
             centroids.append(_centroid_of(inst))
             contours.append(np.asarray(inst["contour"], dtype=np.int32).reshape(-1, 2))
             t = inst.get("type")
@@ -84,14 +80,26 @@ def load_dat(path: str) -> SlideOutput:
     return out
 
 
+def load_dat(path: str) -> SlideOutput:
+    """Load the legacy joblib `.dat` dict output."""
+    import joblib
+
+    return _slideoutput_from_dict(joblib.load(path), path)
+
+
+def load_geoparquet(path: str) -> SlideOutput:
+    """Load a GeoParquet output (repo-root `misc.geoparquet`)."""
+    from misc.geoparquet import read_slide
+
+    return _slideoutput_from_dict(read_slide(path), path)
+
+
 def load(path: str) -> SlideOutput:
-    """Dispatch on extension. GeoParquet support lands in a later workstream."""
+    """Dispatch on extension."""
     ext = os.path.splitext(path)[1].lower()
     if ext == ".dat":
         return load_dat(path)
     if ext in (".parquet", ".geoparquet"):
-        from .geoparquet_io import load_geoparquet  # noqa: WPS433 (lazy)
-
         return load_geoparquet(path)
     raise ValueError(f"Unsupported output format: {path}")
 

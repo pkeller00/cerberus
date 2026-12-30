@@ -33,6 +33,7 @@ from loader.postproc import (
 from misc.utils import get_bounding_box, rm_n_mkdir
 from loader.fast_instance import get_instance_info as fast_get_instance_info
 from infer.canvas import CanvasStore, default_specs
+from misc.geoparquet import write_slide
 
 from shapely.geometry import box as shapely_box
 from shapely.strtree import STRtree
@@ -962,8 +963,10 @@ class InferManager(base.InferManager):
         wsi_inst_info["proc_dimensions"] = self.wsi_proc_shape # YX
         wsi_inst_info["base_dimensions"] = self.wsi_base_shape # YX
         
-        # save dictionary as dat file
-        joblib.dump(wsi_inst_info, f"{output_path}.dat")
+        # stream instances to a compact, queryable GeoParquet (replaces the
+        # monolithic joblib .dat, which held every instance in RAM and pickled
+        # whole — a hard wall at millions of cells).
+        write_slide(f"{output_path}.parquet", wsi_inst_info)
 
         end = time.perf_counter()
         self.logger.info("Gland & Lumen Post Proc Time: {0}".format(end - start))
@@ -1087,7 +1090,7 @@ class InferManager(base.InferManager):
             self.logger.addHandler(fhandler)
             self.logger.setLevel(logging.DEBUG)
 
-            if not os.path.exists(self.output_dir + "/dat/%s.dat" % wsi_basename):
+            if not os.path.exists(self.output_dir + "/dat/%s.parquet" % wsi_basename):
                 self.logger.info(f"Processing {wsi_basename} ...")
                 self.process_single_file(
                     ioconfig, ioconfig_pp, wsi_idx, wsi_basename, self.output_dir
