@@ -46,6 +46,101 @@ from tiatoolbox.wsicore.wsireader import WSIReader, VirtualWSIReader
 
 from . import base
 
+# ---------------------------------------------------------------------------
+# OME-TIFF / flat-TIFF pixel-size (mpp) fix.
+# tiatoolbox<=1.3.1 does not read the physical pixel size from OME-XML, so
+# slides such as *.ome.tif open as a VirtualWSIReader with mpp=None. The whole
+# WSI pipeline resolves patches in "mpp" units, which then fails with
+# "MPP is None". We wrap WSIReader.open so that whenever the backend reports no
+# mpp we recover it from the file's OME-XML (or TIFF resolution tags) and reopen
+# with an explicit mpp plus a derived objective power.
+# ---------------------------------------------------------------------------
+import re as _re
+
+_ORIG_WSIREADER_OPEN = WSIReader.open
+
+
+def _mpp_from_metadata(img_path):
+    """Return (mpp_x, mpp_y) in microns/pixel from OME-XML or TIFF tags, else None."""
+    try:
+        import tifffile
+    except Exception:
+        return None
+    try:
+        with tifffile.TiffFile(str(img_path)) as tif:
+            ome = getattr(tif, "ome_metadata", None)
+            if ome:
+                mx = _re.search(r'PhysicalSizeX="([0-9.eE+-]+)"', ome)
+                my = _re.search(r'PhysicalSizeY="([0-9.eE+-]+)"', ome)
+                if mx and my:
+                    return (float(mx.group(1)), float(my.group(1)))
+            page = tif.pages[0]
+            xr = page.tags.get("XResolution")
+            yr = page.tags.get("YResolution")
+            runit = page.tags.get("ResolutionUnit")
+            if xr is not None and yr is not None and runit is not None:
+                # ResolutionUnit: 2 = inch, 3 = centimetre
+                unit_um = 25400.0 if getattr(runit, "value", 2) == 2 else 10000.0
+
+                def _res_to_mpp(res):
+                    val = res.value
+                    num, den = val if isinstance(val, tuple) else (val, 1)
+                    px_per_unit = (num / den) if den else 0
+                    return (unit_um / px_per_unit) if px_per_unit else None
+
+                mpp_x, mpp_y = _res_to_mpp(xr), _res_to_mpp(yr)
+                if mpp_x and mpp_y:
+                    return (mpp_x, mpp_y)
+    except Exception:
+        return None
+    return None
+
+
+def _wsireader_open_with_mpp(input_img=None, mpp=None, power=None, **kwargs):
+    reader = _ORIG_WSIREADER_OPEN(input_img, mpp=mpp, power=power, **kwargs)
+    if mpp is None:
+        try:
+            if reader.info.mpp is None:
+                found = _mpp_from_metadata(input_img)
+                if found is not None:
+                    power = power if power is not None else round(10.0 / found[0], 1)
+                    reader = _ORIG_WSIREADER_OPEN(
+                        input_img, mpp=found, power=power, **kwargs
+                    )
+        except Exception:
+            pass
+    return reader
+
+
+WSIReader.open = staticmethod(_wsireader_open_with_mpp)
+
+
+# ---------------------------------------------------------------------------
+# numpy>=2.0 .npy header compatibility fix.
+# numpy 2.0 changed scalar repr (e.g. repr(np.int64(144)) == "np.int64(144)").
+# tiatoolbox's merge_prediction builds the cache canvas shape via
+# tuple(np.array(canvas_shape)), i.e. a tuple of numpy scalars, and hands it to
+# np.lib.format.open_memmap. The resulting .npy header is written as
+# "{'shape': (np.int64(13478), ...)}", which ast.literal_eval (used when the
+# file is memory-mapped back in post-processing) cannot parse, raising
+# "malformed node or string ... <ast.Call object>". We wrap open_memmap to
+# coerce the shape to plain Python ints so the header stays literal-eval safe.
+# ---------------------------------------------------------------------------
+_ORIG_OPEN_MEMMAP = np.lib.format.open_memmap
+
+
+def _open_memmap_py_int_shape(*args, **kwargs):
+    if kwargs.get("shape") is not None:
+        kwargs["shape"] = tuple(int(x) for x in kwargs["shape"])
+    elif len(args) >= 4 and args[3] is not None:
+        args = list(args)
+        args[3] = tuple(int(x) for x in args[3])
+        args = tuple(args)
+    return _ORIG_OPEN_MEMMAP(*args, **kwargs)
+
+
+np.lib.format.open_memmap = _open_memmap_py_int_shape
+
 # ! Change this to match with the targets.py gen code
 # target key gen code : post proc class
 _postproc_func_dict = {
@@ -535,7 +630,27 @@ class InferManager(base.InferManager):
             wsi_mask = cv2.cvtColor(wsi_mask, cv2.COLOR_BGR2GRAY)
             wsi_mask[wsi_mask > 0] = 1
         else:
-            wsi_mask = np.ones(self.wsi_proc_shape, dtype=np.uint8)
+            # No mask supplied: automatically generate a tissue mask from a
+            # low-resolution thumbnail (Otsu on greyscale, tissue = darker).
+            # Processing the entire slide (incl. background) is prohibitively
+            # slow, so we restrict inference to detected tissue.
+            try:
+                wsi_thumb_for_mask = self.wsi_handler.slide_thumbnail(
+                    resolution=1.25, units="power"
+                )
+            except Exception:
+                wsi_thumb_for_mask = self.wsi_handler.slide_thumbnail(
+                    resolution=8.0, units="mpp"
+                )
+            thumb_gray = cv2.cvtColor(wsi_thumb_for_mask, cv2.COLOR_RGB2GRAY)
+            _, wsi_mask = cv2.threshold(
+                thumb_gray, 0, 1, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU
+            )
+            # clean up small holes / specks
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+            wsi_mask = cv2.morphologyEx(wsi_mask, cv2.MORPH_OPEN, kernel)
+            wsi_mask = cv2.morphologyEx(wsi_mask, cv2.MORPH_CLOSE, kernel)
+            wsi_mask = wsi_mask.astype(np.uint8)
         mask_downsample_ratio = wsi_mask.shape[0] / self.wsi_proc_shape[0]
         
         if self.save_mask:
@@ -882,7 +997,11 @@ class InferManager(base.InferManager):
                 rm_n_mkdir(self.output_dir + "/mask/")
         
 
-        self.num_loader_workers = 12
+        # NOTE: kept at 0 so patch reading happens in-process. DataLoader
+        # workers are spawned and would not inherit the WSIReader.open mpp
+        # monkeypatch above; for flat/VirtualWSIReader slides (held in memory)
+        # serial reads are fast, so this is not a bottleneck.
+        self.num_loader_workers = 0
         self.num_postproc_workers = 6
 
         ioconfig = IOSegmentorConfig(
