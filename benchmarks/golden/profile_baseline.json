@@ -1,0 +1,28 @@
+{
+  "wall_seconds": 644.9,
+  "exit_code": 0,
+  "phase_seconds": {
+    "prep": 6.514864030999888,
+    "inference": 97.4554552289992,
+    "nuclei_pp": 480.7270883750025,
+    "tissue_pp": 0.5922938529984094,
+    "gland_lumen_pp": 33.84439129000384,
+    "overall": 619.3087843149988
+  },
+  "peak_cache_gib": 6.688,
+  "peak_rss_gib": 20.743,
+  "cmd": [
+    "/tia/lab-share/u1904706/.conda/envs/cerberus_basic/bin/python",
+    "run_infer_wsi.py",
+    "--gpu=0",
+    "--batch_size=32",
+    "--model=/tia/phd-data/u1904706/githubs/local_projects/resnet34_cerberus",
+    "--input_dir=/tia/phd-data/u1904706/githubs/local_projects/example_image",
+    "--output_dir=/tia/phd-data/u1904706/githubs/local_projects/cerberus_output/profile_baseline",
+    "--cache_path=/tmp/dcs-tmp.u1904706/claude-1904706/s/290347789835/scratchpad/pcache",
+    "--logging_dir=/tia/phd-data/u1904706/githubs/local_projects/cerberus_output/profile_baseline/logging",
+    "--wsi_file_ext=.tif",
+    "--save_thumb"
+  ],
+  "postproc_over_gpu": 5.29
+}

@@ -1,0 +1,31 @@
+{
+  "proc_dimensions": [
+    12685,
+    13478
+  ],
+  "Nuclei": {
+    "count": 133569,
+    "type_hist": {
+      "2": 39837,
+      "6": 78388,
+      "4": 2804,
+      "3": 11297,
+      "5": 351,
+      "1": 892
+    }
+  },
+  "Gland": {
+    "count": 283,
+    "type_hist": {
+      "1": 279,
+      "2": 4
+    }
+  },
+  "Lumen": {
+    "count": 311,
+    "type_hist": {
+      "-1": 311
+    }
+  },
+  "_source": "/tia/phd-data/u1904706/githubs/local_projects/cerberus_output/dat/R5-BIOP-17H37191-02.ome.dat"
+}
