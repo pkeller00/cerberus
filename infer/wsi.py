@@ -32,6 +32,7 @@ from loader.postproc import (
 )
 from misc.utils import get_bounding_box, rm_n_mkdir
 from loader.fast_instance import get_instance_info as fast_get_instance_info
+from infer.canvas import CanvasStore, default_specs
 
 from shapely.geometry import box as shapely_box
 from shapely.strtree import STRtree
@@ -663,15 +664,20 @@ class InferManager(base.InferManager):
             wsi_thumb = self.wsi_handler.slide_thumbnail(resolution=1.25, units="power") 
             cv2.imwrite(f"{self.output_dir}/thumb/{wsi_basename}.png", wsi_thumb)
             
-        # warning, the value within this is uninitialized
-        # cache merging map for each  head output
+        # Per-head prediction canvases. CanvasStore replaces tiatoolbox's
+        # full-resolution float32 merge canvases (+ count canvases): INST heads
+        # are stored float16, TYPE/Patch-Class as uint8 class ids, and the
+        # low-frequency gland/lumen/patch-class heads are stored downsampled.
+        # Nuclei stay full resolution so detection is unaffected.
         fx_list = [v["resolution"] for v in ioconfig.output_resolutions]
-        cache_raw_paths = [
-            f"{self.cache_path}/raw.{idx}.npy" for idx, _ in enumerate(fx_list)
+        head_names = [
+            "Nuclei-INST", "Nuclei-TYPE", "Gland-INST",
+            "Gland-TYPE", "Lumen-INST", "Patch-Class",
         ]
-        cache_count_paths = [
-            f"{self.cache_path}/count.{idx}.npy" for idx, _ in enumerate(fx_list)
-        ]
+        canvas_store = CanvasStore(
+            self.cache_path, self.wsi_proc_shape, default_specs(head_names)
+        )
+        cache_raw_paths = [canvas_store.path(idx) for idx, _ in enumerate(fx_list)]
 
         # * retrieve patch placement
         mask_reader = VirtualWSIReader(wsi_mask, mode="bool")
@@ -727,28 +733,15 @@ class InferManager(base.InferManager):
             (patch_locations, patch_predictions) = list(zip(*tile_infer_output))
             patch_predictions = [list(v.values()) for v in patch_predictions]
             patch_locations = [np.squeeze(v) for v in patch_locations]
-            # merging for each head
+            # place each head's patch outputs into its compact canvas
             for idx, _ in enumerate(fx_list):
                 head_predictions = [v[idx] for v in patch_predictions]
-                self.merge_prediction(
-                    self.wsi_proc_shape,
-                    head_predictions,
-                    patch_locations,
-                    save_path=cache_raw_paths[idx],
-                    cache_count_path=cache_count_paths[idx],
-                )
+                canvas_store.place(idx, head_predictions, patch_locations)
 
+        canvas_store.flush()
         end = time.perf_counter()
         self.logger.info("Inference Time: {0}".format(end - start))
 
-        head_names = [
-            "Nuclei-INST",
-            "Nuclei-TYPE",
-            "Gland-INST",
-            "Gland-TYPE",
-            "Lumen-INST",
-            "Patch-Class",
-        ]
         head_caches = list(zip(head_names, cache_raw_paths))
         head_caches = OrderedDict(head_caches)
 
@@ -804,21 +797,11 @@ class InferManager(base.InferManager):
         # * ==== Post processing Tissue Region Classification
 
         start = time.perf_counter()
-        ds_factor = 0.25
         if "Patch-Class" in self.model_args["decoder_kwargs"].keys():
-            # resize the map tile by tile rather than loading entirely in memory
+            # Patch-Class is already stored downsampled; read it as-is instead
+            # of materialising a full-res map and resizing it down.
             map_idx = head_names.index("Patch-Class")
-            mmap_path = "%s/raw.%d.npy" % (self.cache_path, map_idx)
-            pclass_map_ptr = np.load(mmap_path, mmap_mode="r")
-            pclass_map = np.array(pclass_map_ptr)  # load to ram
-            pclass_map = cv2.resize(
-                pclass_map,
-                (0, 0),
-                fx=ds_factor,
-                fy=ds_factor,
-                interpolation=cv2.INTER_NEAREST,
-            )
-            # pclass_map = self._get_resized_map(mmap_path, ds_factor, 5000)
+            pclass_map = np.squeeze(canvas_store.read_lowres(map_idx)).astype(np.float32)
 
             # multiply by tissue masks
             lores_wsimask = cv2.resize(
@@ -872,11 +855,11 @@ class InferManager(base.InferManager):
                 for output_type in ["INST", "TYPE"]:
                     if tissue_code + "-%s" % output_type in head_names:
                         ch_idx = head_names.index(tissue_code + "-%s" % output_type)
-                        tile_pred_map_ptr = np.load(
-                            "%s/raw.%d.npy" % (self.cache_path, ch_idx), mmap_mode="r"
+                        # CanvasStore.read returns a full-resolution float32
+                        # region even when the head is stored downsampled.
+                        tile_pred_map = canvas_store.read(
+                            ch_idx, (cmin, rmin), (cmax, rmax)
                         )
-                        tile_pred_map = tile_pred_map_ptr[rmin:rmax, cmin:cmax]
-                        tile_pred_map = np.array(tile_pred_map)  # from mmap to ram
                         # only consider probability map in the considered tissue segment
                         if tile_pred_map.shape[0] != mask_idx.shape[0] and tile_pred_map.shape[1] != mask_idx.shape[1]:
                             # resize tissue mask 
