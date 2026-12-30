@@ -1,10 +1,14 @@
 import cv2
+import os
 import math
 import random
 import colorsys
 import numpy as np
 import itertools
 import yaml
+
+# repo root, so dataset.yml resolves regardless of the working directory
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 import matplotlib.pyplot as plt
 from matplotlib import cm
 
@@ -187,7 +191,7 @@ def visualize_instances_dict_orig(input_image, inst_dict_):
     overlay = np.copy((input_image).astype(np.uint8))
 
 
-    with open("dataset.yml") as fptr:
+    with open(os.path.join(_REPO_ROOT, "dataset.yml")) as fptr:
         dataset_info = yaml.full_load(fptr)
 
     # enforce ordering of overlay

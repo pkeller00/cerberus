@@ -3,7 +3,7 @@ import copy
 import numpy as np
 from skimage import morphology
 from skimage.segmentation import watershed
-from scipy.ndimage import measurements
+from scipy.ndimage import label as ndi_label
 from scipy.ndimage.morphology import binary_fill_holes
 
 from misc.utils import get_bounding_box
@@ -154,7 +154,7 @@ class PostProcInstErodedMap(PostProcABC):
         inst_fg = np.squeeze(inst_fg)
         inst_fg = np.array(inst_fg > 0.5)
         inst_fg = morphology.remove_small_objects(inst_fg, min_size=1500)
-        inst_lab = measurements.label(inst_fg)[0]
+        inst_lab = ndi_label(inst_fg)[0]
 
         output_map = np.zeros([inst_lab.shape[0], inst_lab.shape[1]])
         id_list = np.unique(inst_lab).tolist()[1:]
@@ -186,7 +186,7 @@ class PostProcInstErodedMap(PostProcABC):
         inst_fg = np.squeeze(inst_fg)
         inst_fg = np.array(inst_fg > 0.5)
         inst_fg = morphology.remove_small_objects(inst_fg, min_size=150)
-        inst_lab = measurements.label(inst_fg)[0]
+        inst_lab = ndi_label(inst_fg)[0]
 
         output_map = np.zeros([inst_lab.shape[0], inst_lab.shape[1]])
         id_list = np.unique(inst_lab).tolist()[1:]
@@ -218,7 +218,7 @@ class PostProcInstErodedMap(PostProcABC):
         inst_fg = np.squeeze(inst_fg)
         inst_fg = np.array(inst_fg > 0.5)
         inst_fg = morphology.remove_small_objects(inst_fg, min_size=8)
-        inst_lab = measurements.label(inst_fg)[0]
+        inst_lab = ndi_label(inst_fg)[0]
 
         output_map = np.zeros([inst_lab.shape[0], inst_lab.shape[1]])
         id_list = np.unique(inst_lab).tolist()[1:]
@@ -285,7 +285,7 @@ class PostProcInstErodedContourMap(PostProcABC):
         inst_fg = np.array(inst_fg > 0.55)
         # inst_fg = morphology.remove_small_objects(inst_fg, min_size=1500)
         inst_fg = morphology.remove_small_objects(inst_fg, min_size=int(1000*(ds_factor**2)))
-        inst_lab = measurements.label(inst_fg)[0]
+        inst_lab = ndi_label(inst_fg)[0]
 
         output_map = np.zeros([inst_lab.shape[0], inst_lab.shape[1]])
         id_list = np.unique(inst_lab).tolist()[1:]
@@ -326,7 +326,7 @@ class PostProcInstErodedContourMap(PostProcABC):
         inst_fg = inst_inner_raw - inst_cnt 
         inst_fg = np.array(inst_fg > 0.5)
         inst_fg = morphology.remove_small_objects(inst_fg, min_size=int(150*(ds_factor**2)))
-        inst_lab = measurements.label(inst_fg)[0]
+        inst_lab = ndi_label(inst_fg)[0]
 
         output_map = np.zeros([inst_lab.shape[0], inst_lab.shape[1]])
         id_list = np.unique(inst_lab).tolist()[1:]
@@ -363,18 +363,18 @@ class PostProcInstErodedContourMap(PostProcABC):
         inst_msk = np.array(inst_raw > 0.5)
         if np.sum(inst_msk) > 0:
             inst_msk = cv2.erode(inst_msk.astype('uint8'), k_disk, iterations=1)
-            inst_msk = measurements.label(inst_msk)[0]
+            inst_msk = ndi_label(inst_msk)[0]
             inst_msk = morphology.remove_small_objects(inst_msk, min_size=8)
             inst_msk = np.array(inst_msk > 0)
 
             inst_mrk = inst_inner_raw
             inst_mrk = np.array(inst_mrk > 0.5)
-            inst_mrk = measurements.label(inst_mrk)[0]
+            inst_mrk = ndi_label(inst_mrk)[0]
             inst_mrk = morphology.remove_small_objects(inst_mrk, min_size=4)
 
             marker = inst_mrk.copy()
             marker = binary_fill_holes(marker)
-            marker = measurements.label(marker)[0]
+            marker = ndi_label(marker)[0]
             output_map = watershed(-inst_inner_raw, marker, mask=inst_msk)
         else:
             output_map = np.zeros([inst_msk.shape[0], inst_msk.shape[1]])

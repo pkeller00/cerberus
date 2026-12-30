@@ -10,7 +10,6 @@ import sys
 import time
 import logging
 import uuid
-import joblib
 from collections import OrderedDict
 from typing import List, Tuple, Union
 
@@ -21,8 +20,7 @@ import torch
 import torch.multiprocessing as torch_mp
 import torch.utils.data as torch_data
 import tqdm
-import yaml
-from scipy.ndimage import measurements
+from scipy.ndimage import label as ndi_label
 from datetime import datetime
 
 from loader.postproc import (
@@ -38,13 +36,11 @@ from misc.geoparquet import write_slide
 from shapely.geometry import box as shapely_box
 from shapely.strtree import STRtree
 
-from tiatoolbox.tools.patchextraction import PatchExtractor
 from tiatoolbox.models import (
     IOSegmentorConfig,
     NucleusInstanceSegmentor,
     WSIStreamDataset,
 )
-from tiatoolbox.models.architecture.hovernet import HoVerNet
 from tiatoolbox.wsicore.wsireader import WSIReader, VirtualWSIReader
 
 from . import base
@@ -502,57 +498,6 @@ class InferManager(base.InferManager):
             tissue_info.append([0, self.wsi_mask_lab.shape[0], 0, self.wsi_mask_lab.shape[1]])
         return tissue_info
 
-    def _get_resized_map(self, mmap_path, ds_factor, read_size):
-        """Resize an image tile-by-tile and then merge together. Convenient for large
-        arrays that otherwise may result in memory errors when resizing the entire array."""
-
-        read_size = [read_size, read_size]
-
-        # ! the coordinates are in XY not YX
-        (tile_coords, _) = PatchExtractor.get_coordinates(
-            image_shape=self.wsi_proc_shape,
-            patch_input_shape=read_size,
-            patch_output_shape=read_size,
-            stride_shape=read_size,
-        )
-
-        _
-        read_size = (np.array(read_size)).astype(np.int64)
-        new_shape = [int(round(v * ds_factor)) for v in self.wsi_proc_shape]
-
-        # create empty array to populate
-        resized_pred_map = np.zeros(new_shape)
-        for tile_coord in tile_coords:
-            tile_pred_map = wsi_map_ptr[
-                tile_coord[1] : tile_coord[3], tile_coord[0] : tile_coord[2],
-            ]
-            if 0 not in list(tile_pred_map.shape):
-                tile_pred_map = np.array(tile_pred_map)  # from mmap to ram
-                resize_tile_pred_map = cv2.resize(
-                    tile_pred_map,
-                    (0, 0),
-                    fx=ds_factor,
-                    fy=ds_factor,
-                    interpolation=cv2.INTER_NEAREST,
-                )
-                new_coord = (tile_coord * ds_factor).astype(np.int32)
-
-                resized_tmp = resized_pred_map[
-                    new_coord[1] : new_coord[3], new_coord[0] : new_coord[2],
-                ]
-                # make sure nothing breaks!
-                if resized_tmp.shape != resize_tile_pred_map.shape:
-                    resize_tile_pred_map = cv2.resize(
-                        resize_tile_pred_map,
-                        (resized_tmp.shape[1], resized_tmp.shape[0]),
-                        interpolation=cv2.INTER_NEAREST,
-                    )
-                resized_pred_map[
-                    new_coord[1] : new_coord[3], new_coord[0] : new_coord[2],
-                ] = resize_tile_pred_map
-
-        return resized_pred_map
-
     def _parse_args(self, run_args):
         """Parse command line arguments and set as instance variables."""
         for variable, value in run_args.items():
@@ -563,22 +508,6 @@ class InferManager(base.InferManager):
         self.patch_input_shape = [self.patch_input_shape, self.patch_input_shape]
         self.patch_output_shape = [self.patch_output_shape, self.patch_output_shape]
         return
-
-    @staticmethod
-    def merge_prediction(
-        canvas_shape: Union[Tuple[int], List[int], np.ndarray],
-        predictions: List[np.ndarray],
-        locations: Union[List, np.ndarray],
-        save_path: Union[str, pathlib.Path] = None,
-        cache_count_path: Union[str, pathlib.Path] = None,
-    ):
-        return NucleusInstanceSegmentor.merge_prediction(
-            canvas_shape,
-            predictions,
-            locations,
-            save_path,
-            cache_count_path,
-        )
 
     def _merge_inst_results(self, inst_dict, futures, has_workers=False):
         """Helper to aggregate results from parallel workers."""
@@ -760,8 +689,6 @@ class InferManager(base.InferManager):
 
         # # * ==== Post processing Nuclei
         wsi_inst_info = {}
-        with open("dataset.yml") as fptr:
-            dataset_info = yaml.full_load(fptr)
 
         start = time.perf_counter()
         tile_info_sets = self._get_tile_info(self.wsi_proc_shape[::-1], ioconfig_pp)
@@ -835,7 +762,7 @@ class InferManager(base.InferManager):
         # * ==== Post processing Gland and Lumen
         start = time.perf_counter()
         # get labelled mask
-        self.wsi_mask_lab = measurements.label(wsi_mask)[0]
+        self.wsi_mask_lab = ndi_label(wsi_mask)[0]
         tissue_info_list = self._get_tissue_info()
 
         target_list = ["gland", "lumen"]
