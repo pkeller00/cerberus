@@ -1,133 +1,224 @@
-"""run_infer_wsi.py
+"""Cerberus multi-slide WSI inference driver.
 
-Usage:
-  run_infer_wsi.py [--gpu=<id>] [--model=<path>] [--nr_inference_workers=<n>] \
-            [--nr_post_proc_workers=<n>] [--batch_size=<n>] [--tile_shape=<n>] [--chunk_shape=<n>] \
-            [--ambiguous_size=<int>] [--wsi_proc_mag=<n>] [--wsi_file_ext=<str>] [--cache_path=<path>] \
-            [--logging_dir=<path>] [--input_dir=<path>] [--msk_dir=<path>] [--output_dir=<path>] [--patch_input_shape=<n>] \
-            [--patch_output_shape=<n>] [--wsi_bulk_idx=<n>] [--wsi_proc_step=<n>] [--save_thumb] [--save_mask]
-  run_infer_wsi.py (-h | --help)
-  run_infer_wsi.py --version
+Typed, argparse-based CLI (replaces the old docopt help-string interface).
+Discovers slides in an input directory, optionally shards the list across
+parallel processes/GPUs, and runs inference. Settings can also come from a YAML
+file via ``--config``; explicit CLI flags override the file.
 
-Options:
-  -h --help                   Show this string.
-  --version                   Show version.
-  --gpu=<id>                  GPU list. [default: 0]
-  --model=<path>              Path to saved checkpoint.
-  --nr_inference_workers=<n>  Number of workers during inference. [default: 0]
-  --nr_post_proc_workers=<n>  Number of workers during post-processing. [default: 0]
-  --batch_size=<n>            Batch size. [default: 30]
-  --tile_shape=<n>            Shape of tile for processing. [default: 2048]
-  --chunk_shape=<n>           Shape of tile for processing. [default: 15000]
-  --ambiguous_size=<int>      Define ambiguous region along tiling grid to perform re-post processing. [default: 64]
-  --wsi_proc_mag=<n>          Microns per pixel used for WSI processing. [default: 0.5]
-  --wsi_file_ext=<str>        File extension of WSIs to process. [default: .svs]
-  --cache_path=<path>         Path for cache. Should be placed on SSD with at least 100GB. [default: cache/]
-  --logging_dir=<path>        Path for python logging. [default: logging/]
-  --input_dir=<path>          Path to input data directory. Assumes the files are not nested within directory.
-  --msk_dir=<path>            Path to directory containing tissue masks. Should have the same name as corresponding WSIs.
-  --output_dir=<path>         Path to output data directory. Will create automtically if doesn't exist. [default: output/]
-  --patch_input_shape=<n>     Shape of input patch to the network- Assume square shape. [default: 448]
-  --patch_output_shape=<n>    Shape of network output- Assume square shape. [default: 144]
-  --wsi_bulk_idx=<n>          Index for batch processing. Indexing is from 0 to n-1. [default: 1]
-  --wsi_proc_step=<n>         Increments for batch WSI processing. [default: 10]
-  --save_thumb                Whether to save the slide thumbnail
-  --save_mask                 Whether to save the slide mask
+Examples
+--------
+    # all slides in a directory, single GPU
+    python run_infer_wsi.py --model /path/to/model \
+        --input-dir /data/slides --output-dir /data/out --wsi-file-ext .svs
 
+    # from a config file
+    python run_infer_wsi.py --config configs/run.yml
+
+    # shard 0 of 2 on GPU 0 (launch the other shard on GPU 1 in parallel)
+    python run_infer_wsi.py --config configs/run.yml --gpu 0 --shard 0 --num-shards 2
 """
+from __future__ import annotations
 
-import os
-import yaml
+import argparse
 import glob
-import numpy as np
-from docopt import docopt
+import os
+import sys
+from dataclasses import dataclass, fields
+from typing import List, Optional
+
+import yaml
 
 from misc.utils import rm_n_mkdir
 
-# -------------------------------------------------------------------------------------------------------
 
-if __name__ == "__main__":
-    args = docopt(__doc__, version="CoBi Gland Inference")
+@dataclass
+class WSIRunConfig:
+    """Typed configuration for a WSI inference run."""
 
-    if args["--gpu"]:
-       os.environ["CUDA_VISIBLE_DEVICES"] = args["--gpu"]
+    # required
+    model: str = ""
+    input_dir: str = ""
+    output_dir: str = "output/"
 
-    input_dir =  args["--input_dir"]
-    output_dir =  args["--output_dir"]
-    logging_dir =  args["--logging_dir"]
-    cache_path = args["--cache_path"] + args["--wsi_bulk_idx"]
-    wsi_file_ext = args["--wsi_file_ext"]
+    # I/O
+    gpu: str = "0"
+    cache_path: str = "cache/"
+    logging_dir: str = "logging/"
+    msk_dir: Optional[str] = None
+    # file extension(s) of slides to process; comma-separated for several,
+    # e.g. ".svs,.ndpi,.tif". Anything tiatoolbox can open is accepted.
+    wsi_file_ext: str = ".svs"
 
-    # create output directory
-    if not os.path.exists(output_dir):
-        rm_n_mkdir(output_dir)
-    
-    # create logging directory
-    if not os.path.exists(logging_dir):
-        rm_n_mkdir(logging_dir)
+    # processing
+    wsi_proc_mag: float = 0.5
+    batch_size: int = 30
+    nr_inference_workers: int = 4
+    nr_post_proc_workers: int = 6
+    tile_shape: int = 2048
+    chunk_shape: int = 15000
+    ambiguous_size: int = 64
+    patch_input_shape: int = 448
+    patch_output_shape: int = 144
 
-    wsi_file_list = glob.glob(f"{input_dir}/*{wsi_file_ext}")
-    wsi_file_list.sort()
+    # outputs
+    save_thumb: bool = False
+    save_mask: bool = False
 
-    wsi_list = []
-    mask_list = []
-    for wsi_filename in wsi_file_list:
-        wsi_basename = os.path.basename(wsi_filename)
-        wsi_basename = wsi_basename[:-5]
-        # only consider if mask exists! However, if mask directory not supplied, process all! 
-        if not args["--msk_dir"]:
-            wsi_list.append(wsi_filename)
+    # sharding: split the discovered slide list into ``num_shards`` contiguous
+    # pieces and process only ``shard`` (0-based). Default = all slides in one
+    # process. Launch one process per shard (one per GPU) to parallelise.
+    shard: int = 0
+    num_shards: int = 1
+
+    def validate(self) -> None:
+        if not self.model:
+            raise SystemExit("error: --model is required")
+        if not self.input_dir:
+            raise SystemExit("error: --input-dir is required")
+        if self.num_shards < 1:
+            raise SystemExit("error: --num-shards must be >= 1")
+        if not (0 <= self.shard < self.num_shards):
+            raise SystemExit("error: --shard must be in [0, num_shards)")
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="Cerberus multi-slide WSI inference.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    d = WSIRunConfig()
+    p.add_argument("--config", help="YAML config file; CLI flags override it.")
+    p.add_argument("--model", help="Path to the saved model checkpoint directory.")
+    p.add_argument("--input-dir", help="Directory of slides (not nested).")
+    p.add_argument("--output-dir", default=None, help=f"Output directory. [{d.output_dir}]")
+    p.add_argument("--gpu", default=None, help=f"CUDA_VISIBLE_DEVICES value. [{d.gpu}]")
+    p.add_argument("--cache-path", default=None, help="Scratch/cache dir (fast SSD).")
+    p.add_argument("--logging-dir", default=None, help="Per-slide log directory.")
+    p.add_argument("--msk-dir", default=None, help="Optional tissue-mask directory.")
+    p.add_argument("--wsi-file-ext", default=None,
+                   help="Slide extension(s), comma-separated for several.")
+    p.add_argument("--wsi-proc-mag", type=float, default=None, help="Processing mpp.")
+    p.add_argument("--batch-size", type=int, default=None)
+    p.add_argument("--nr-inference-workers", type=int, default=None)
+    p.add_argument("--nr-post-proc-workers", type=int, default=None)
+    p.add_argument("--tile-shape", type=int, default=None)
+    p.add_argument("--chunk-shape", type=int, default=None)
+    p.add_argument("--ambiguous-size", type=int, default=None)
+    p.add_argument("--patch-input-shape", type=int, default=None)
+    p.add_argument("--patch-output-shape", type=int, default=None)
+    p.add_argument("--save-thumb", action="store_true", default=None,
+                   help="Save slide thumbnails.")
+    p.add_argument("--save-mask", action="store_true", default=None,
+                   help="Save tissue masks.")
+    p.add_argument("--shard", type=int, default=None, help="This shard index (0-based).")
+    p.add_argument("--num-shards", type=int, default=None, help="Total number of shards.")
+    return p
+
+
+def load_config(argv: Optional[List[str]] = None) -> WSIRunConfig:
+    """Resolve config from (defaults < YAML file < CLI flags)."""
+    args = _build_parser().parse_args(argv)
+    valid = {f.name for f in fields(WSIRunConfig)}
+    values: dict = {}
+
+    if args.config:
+        with open(args.config) as fptr:
+            file_cfg = yaml.full_load(fptr) or {}
+        unknown = set(file_cfg) - valid
+        if unknown:
+            raise SystemExit(f"error: unknown config keys: {sorted(unknown)}")
+        values.update(file_cfg)
+
+    # CLI flags: argparse stores dashes as underscores; None means "not given"
+    for key, val in vars(args).items():
+        if key == "config" or val is None:
+            continue
+        if key in valid:
+            values[key] = val
+
+    cfg = WSIRunConfig(**values)
+    cfg.validate()
+    return cfg
+
+
+def discover_slides(cfg: WSIRunConfig) -> tuple[list, list]:
+    """Return (wsi_paths, mask_paths) after extension and shard filtering."""
+    exts = [e.strip() for e in cfg.wsi_file_ext.split(",") if e.strip()]
+    paths: list = []
+    for ext in exts:
+        paths.extend(glob.glob(os.path.join(cfg.input_dir, f"*{ext}")))
+    paths = sorted(set(paths))
+
+    wsi_list, mask_list = [], []
+    for wsi_path in paths:
+        if not cfg.msk_dir:
+            wsi_list.append(wsi_path)
             mask_list.append(None)
-        elif os.path.isfile(args["--msk_dir"] + wsi_basename + ".png"):
-            wsi_list.append(wsi_filename)
-            mask_list.append(args["--msk_dir"] + wsi_basename + ".png")
-    
-    proc_list = []
-    for idx, entry in enumerate(wsi_list):
-        proc_list.append(idx)
+            continue
+        # match a mask named like the slide (minus its extension) + .png
+        stem = os.path.basename(wsi_path)
+        for ext in exts:
+            if stem.endswith(ext):
+                stem = stem[: -len(ext)]
+                break
+        mask_path = os.path.join(cfg.msk_dir, stem + ".png")
+        if os.path.isfile(mask_path):
+            wsi_list.append(wsi_path)
+            mask_list.append(mask_path)
 
-    step = int(args["--wsi_proc_step"])
-    start_idx = (int(args["--wsi_bulk_idx"]) - 1) * step
-    end_idx = int(args["--wsi_bulk_idx"]) * step
+    # contiguous shard split
+    if cfg.num_shards > 1:
+        shards = [wsi_list[i::cfg.num_shards] for i in range(cfg.num_shards)]
+        mshards = [mask_list[i::cfg.num_shards] for i in range(cfg.num_shards)]
+        wsi_list, mask_list = shards[cfg.shard], mshards[cfg.shard]
+    return wsi_list, mask_list
 
-    proc_list = proc_list[start_idx:end_idx]
-    wsi_list = np.array(wsi_list)[proc_list].tolist()
-    mask_list = np.array(mask_list)[proc_list].tolist()
-    
-    print('Number of WSIs in list:', len(wsi_list))
 
-    run_root_dir = args["--model"]
-    checkpoint_path = "%s/weights.tar" % run_root_dir
-    with open("%s/settings.yml" % (run_root_dir)) as fptr:
+def main(argv: Optional[List[str]] = None) -> int:
+    cfg = load_config(argv)
+    os.environ["CUDA_VISIBLE_DEVICES"] = cfg.gpu
+
+    for path in (cfg.output_dir, cfg.logging_dir):
+        if not os.path.exists(path):
+            rm_n_mkdir(path)
+
+    wsi_list, mask_list = discover_slides(cfg)
+    if not wsi_list:
+        print(f"No slides found in {cfg.input_dir} (ext={cfg.wsi_file_ext}).")
+        return 1
+    shard_note = f" (shard {cfg.shard}/{cfg.num_shards})" if cfg.num_shards > 1 else ""
+    print(f"Number of WSIs to process{shard_note}: {len(wsi_list)}")
+
+    # a separate cache dir per shard so parallel processes never collide
+    cache_path = cfg.cache_path
+    if cfg.num_shards > 1:
+        cache_path = f"{cfg.cache_path.rstrip('/')}_shard{cfg.shard}"
+
+    checkpoint_path = os.path.join(cfg.model, "weights.tar")
+    with open(os.path.join(cfg.model, "settings.yml")) as fptr:
         run_paramset = yaml.full_load(fptr)
 
-    target_list = ["gland", "lumen", "nuclei", "patch-class"] # all tasks considered by Cerberus
-
     run_args = {
-        "nr_inference_workers": int(args["--nr_inference_workers"]),
-        "nr_post_proc_workers": int(args["--nr_post_proc_workers"]),
-        "batch_size": int(args["--batch_size"]),
+        "nr_inference_workers": cfg.nr_inference_workers,
+        "nr_post_proc_workers": cfg.nr_post_proc_workers,
+        "batch_size": cfg.batch_size,
         "input_list": wsi_list,
         "mask_list": mask_list,
-        "output_dir": output_dir,
-        "patch_input_shape": int(args["--patch_input_shape"]),
-        "patch_output_shape": int(args["--patch_output_shape"]),
-        "save_thumb": args["--save_thumb"],
-        "save_mask": args["--save_mask"],
-        "mask_dir": args["--msk_dir"],
-        "postproc_list": target_list,
-    }
-
-    wsi_run_args = {
-        "msk_dir": args["--msk_dir"],
-        "tile_shape": int(args["--tile_shape"]),
-        "chunk_shape": int(args["--chunk_shape"]),
-        "ambiguous_size": int(args["--ambiguous_size"]),
+        "output_dir": cfg.output_dir,
+        "patch_input_shape": cfg.patch_input_shape,
+        "patch_output_shape": cfg.patch_output_shape,
+        "save_thumb": cfg.save_thumb,
+        "save_mask": cfg.save_mask,
+        "mask_dir": cfg.msk_dir,
+        "msk_dir": cfg.msk_dir,
+        "postproc_list": ["gland", "lumen", "nuclei", "patch-class"],
+        "tile_shape": cfg.tile_shape,
+        "chunk_shape": cfg.chunk_shape,
+        "ambiguous_size": cfg.ambiguous_size,
         "cache_path": cache_path,
-        "logging_dir": logging_dir,
-        "wsi_proc_mag": float(args["--wsi_proc_mag"]),
+        "logging_dir": cfg.logging_dir,
+        "wsi_proc_mag": cfg.wsi_proc_mag,
     }
-    run_args.update(wsi_run_args)
 
     from infer.wsi import InferManager
 
@@ -136,4 +227,18 @@ if __name__ == "__main__":
         decoder_dict=run_paramset["dataset_kwargs"]["req_target_code"],
         model_args=run_paramset["model_kwargs"],
     )
-    infer.process_wsi_list(run_args)
+    summary = infer.process_wsi_list(run_args)
+
+    if summary is not None:
+        print(
+            f"\nDone. processed={summary['processed']} "
+            f"skipped={summary['skipped']} failed={len(summary['failed'])}"
+        )
+        for name, err in summary["failed"]:
+            print(f"  FAILED {name}: {err}")
+        return 1 if summary["failed"] else 0
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

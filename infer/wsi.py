@@ -1000,7 +1000,11 @@ class InferManager(base.InferManager):
         )
         self._loader = loader
 
-        # iterate over list of wsi filepaths
+        # iterate over list of wsi filepaths. One slide failing must not abort
+        # the whole batch (unattended 100-slide runs), so each is isolated:
+        # fresh cache, caught errors, recorded outcome.
+        summary = {"processed": 0, "skipped": 0, "failed": []}
+        n_total = len(self.imgs)
         for wsi_idx, wsi_path in enumerate(self.imgs):
             wsi_basename = pathlib.Path(wsi_path).stem
             start = time.perf_counter()
@@ -1017,21 +1021,36 @@ class InferManager(base.InferManager):
             self.logger.addHandler(fhandler)
             self.logger.setLevel(logging.DEBUG)
 
-            if not os.path.exists(self.output_dir + "/dat/%s.parquet" % wsi_basename):
+            tag = f"[{wsi_idx + 1}/{n_total}] {wsi_basename}"
+            if os.path.exists(self.output_dir + "/dat/%s.parquet" % wsi_basename):
+                self.logger.warning(f"Skip {wsi_basename}- already processed!")
+                print(f"{tag}: skip (already processed)")
+                summary["skipped"] += 1
+                self.logger.handlers.clear()
+                continue
+
+            # per-slide cache reset so a prior crash can't poison this slide
+            rm_n_mkdir(self.cache_path)
+            try:
                 self.logger.info(f"Processing {wsi_basename} ...")
+                print(f"{tag}: processing ...")
                 self.process_single_file(
                     ioconfig, ioconfig_pp, wsi_idx, wsi_basename, self.output_dir
                 )
                 end = time.perf_counter()
                 self.logger.info("Overall Time: {0}".format(end - start))
                 self.logger.info("Finish")
-            else:
-                self.logger.warning(f"Skip {wsi_basename}- already processed!")
+                print(f"{tag}: done in {end - start:.1f}s")
+                summary["processed"] += 1
+            except Exception as exc:  # noqa: BLE001 - isolate per-slide failures
+                self.logger.exception(f"Failed {wsi_basename}")
+                print(f"{tag}: FAILED - {exc}")
+                summary["failed"].append((wsi_basename, str(exc)))
+            finally:
+                self.logger.handlers.clear()  # close logger
 
-            self.logger.handlers.clear() # close logger
-            
         rm_n_mkdir(self.cache_path)  # clean up all cache
 
         # clean up memory
         self._loader = None
-        return
+        return summary

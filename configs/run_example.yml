@@ -1,0 +1,25 @@
+# Example Cerberus WSI inference config.
+#   python run_infer_wsi.py --config configs/run_example.yml
+# Any field maps 1:1 to WSIRunConfig in run_infer_wsi.py. CLI flags override
+# what is set here (e.g. add --gpu 1 --shard 1 --num-shards 2 for a second GPU).
+
+model: /tia/phd-data/u1904706/githubs/local_projects/resnet34_cerberus
+input_dir: /tia/phd-data/u1904706/githubs/local_projects/example_image
+output_dir: /tia/phd-data/u1904706/githubs/local_projects/cerberus_output
+cache_path: /tmp/dcs-tmp.u1904706/claude-1904706/s/290347789835/scratchpad/cache
+logging_dir: /tia/phd-data/u1904706/githubs/local_projects/cerberus_output/logging
+
+# one or several, comma-separated: ".svs,.ndpi,.tif"
+wsi_file_ext: .tif
+wsi_proc_mag: 0.5
+
+batch_size: 25
+nr_inference_workers: 4   # keep modest for flat slides (RAM per worker)
+nr_post_proc_workers: 6
+
+save_thumb: true
+save_mask: false
+
+# split across N parallel processes/GPUs; 1 = all slides here
+shard: 0
+num_shards: 1
