@@ -31,6 +31,7 @@ from loader.postproc import (
     get_inst_info_dict,
 )
 from misc.utils import get_bounding_box, rm_n_mkdir
+from loader.fast_instance import get_instance_info as fast_get_instance_info
 
 from shapely.geometry import box as shapely_box
 from shapely.strtree import STRtree
@@ -242,7 +243,9 @@ def _process_tile_predictions(
     idx_dict = {"Nuclei-INST": [0, 2], "Nuclei-TYPE": [2, 4]}  # channel starting idx
     raw_map = np.concatenate([np.array(inst_ptr), np.array(type_ptr)], axis=-1)
     inst_map, type_map = postproc.post_process(raw_map, idx_dict, "Nuclei")
-    inst_dict = HoVerNet.get_instance_info(inst_map, type_map)
+    # fast_instance.get_instance_info replaces HoVerNet.get_instance_info, which
+    # scanned the whole tile once per instance (~20x slower on dense tiles).
+    inst_dict = fast_get_instance_info(inst_map, type_map)
     # should be rare, no nuclei detected in input images
     if len(inst_dict) == 0:
         return {}, []
