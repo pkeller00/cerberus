@@ -445,8 +445,12 @@ def infer_step(img_list, model, output_shape, head_name_list):
 
     #### *
     model.eval()
-    with torch.no_grad():
-        pred_dict = model(img_list)
+    # fp16 autocast: big GPU speedup on A100 with negligible effect on the
+    # softmax/argmax outputs used downstream. inference_mode is a faster no_grad.
+    with torch.inference_mode():
+        with torch.autocast(device_type="cuda", dtype=torch.float16):
+            pred_dict = model(img_list)
+        pred_dict = OrderedDict([[k, v.float()] for k, v in pred_dict.items()])
     
     proc_func_dict = {
         "Lumen-INST": lambda x: torch.softmax(x, -1)[..., 1:],

@@ -56,7 +56,9 @@ def default_specs(head_names: Sequence[str], downsample: Dict[str, int] | None =
     INST -> probabilities; TYPE / Patch-Class -> class-id labels. Low-frequency
     heads default to downsampled storage.
     """
-    ds = {"Gland-INST": 2, "Gland-TYPE": 2, "Lumen-INST": 2, "Patch-Class": 4}
+    # Lumen are small structures, so they are kept full resolution; glands are
+    # large and patch-class is coarse, so those are stored downsampled.
+    ds = {"Gland-INST": 2, "Gland-TYPE": 2, "Lumen-INST": 1, "Patch-Class": 4}
     if downsample:
         ds.update(downsample)
     specs = []

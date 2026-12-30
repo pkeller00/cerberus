@@ -143,6 +143,18 @@ def _open_memmap_py_int_shape(*args, **kwargs):
 
 np.lib.format.open_memmap = _open_memmap_py_int_shape
 
+
+def _dataloader_worker_init(worker_id):
+    """DataLoader worker initialiser.
+
+    Spawned worker processes do not inherit the module-level WSIReader.open mpp
+    patch / open_memmap shim above. Resolving this function in the worker (and
+    the explicit import below) re-imports this module there, which re-applies
+    those patches, so patch reading can run in parallel workers on slides whose
+    mpp is only recoverable via the OME-XML fallback.
+    """
+    import infer.wsi  # noqa: F401  (side effect: applies module-level patches)
+
 # ! Change this to match with the targets.py gen code
 # target key gen code : post proc class
 _postproc_func_dict = {
@@ -983,11 +995,14 @@ class InferManager(base.InferManager):
                 rm_n_mkdir(self.output_dir + "/mask/")
         
 
-        # NOTE: kept at 0 so patch reading happens in-process. DataLoader
-        # workers are spawned and would not inherit the WSIReader.open mpp
-        # monkeypatch above; for flat/VirtualWSIReader slides (held in memory)
-        # serial reads are fast, so this is not a bottleneck.
-        self.num_loader_workers = 0
+        # Parallel patch loading overlaps CPU patch extraction with GPU compute.
+        # Spawned workers re-apply the WSIReader.open mpp patch via
+        # worker_init_fn=_dataloader_worker_init below. NOTE: for flat (non
+        # pyramidal) slides each worker holds its own copy of the whole image in
+        # RAM, so keep this modest for those; pyramidal readers (SVS etc.) read
+        # tiles on demand and scale to more workers cheaply. Override with the
+        # --nr_inference_workers run arg.
+        self.num_loader_workers = int(getattr(self, "nr_inference_workers", 0) or 4)
         self.num_postproc_workers = 6
 
         ioconfig = IOSegmentorConfig(
@@ -1051,6 +1066,7 @@ class InferManager(base.InferManager):
             batch_size=self.batch_size,
             num_workers=self.num_loader_workers,
             persistent_workers=self.num_loader_workers > 0,
+            worker_init_fn=_dataloader_worker_init if self.num_loader_workers > 0 else None,
         )
         self._loader = loader
 
