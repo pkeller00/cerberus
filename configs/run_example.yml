@@ -13,6 +13,11 @@ logging_dir: /tia/phd-data/u1904706/githubs/local_projects/cerberus_output/loggi
 wsi_file_ext: .tif
 wsi_proc_mag: 0.5
 
+# which outputs to compute: nuclei, gland, lumen, patch (tissue-type), or "all".
+# only the selected heads are computed and stored. gland and patch are
+# interlocked; lumen pulls gland + patch; nuclei is independent.
+targets: all
+
 batch_size: 25
 nr_inference_workers: 4   # keep modest for flat slides (RAM per worker)
 nr_post_proc_workers: 6

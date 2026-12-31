@@ -49,6 +49,12 @@ class WSIRunConfig:
     # e.g. ".svs,.ndpi,.tif". Anything tiatoolbox can open is accepted.
     wsi_file_ext: str = ".svs"
 
+    # which outputs to compute. Comma list of: nuclei, gland, lumen, patch
+    # (patch == tissue-type), or "all". Only the selected heads are computed and
+    # their canvases written. Dependencies: gland and patch are interlocked
+    # (either pulls both); lumen pulls gland + patch; nuclei is independent.
+    targets: str = "all"
+
     # processing
     wsi_proc_mag: float = 0.5
     batch_size: int = 30
@@ -97,6 +103,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--msk-dir", default=None, help="Optional tissue-mask directory.")
     p.add_argument("--wsi-file-ext", default=None,
                    help="Slide extension(s), comma-separated for several.")
+    p.add_argument("--targets", default=None,
+                   help="Outputs to compute: nuclei,gland,lumen,patch or 'all'.")
     p.add_argument("--wsi-proc-mag", type=float, default=None, help="Processing mpp.")
     p.add_argument("--batch-size", type=int, default=None)
     p.add_argument("--nr-inference-workers", type=int, default=None)
@@ -139,6 +147,52 @@ def load_config(argv: Optional[List[str]] = None) -> WSIRunConfig:
     cfg = WSIRunConfig(**values)
     cfg.validate()
     return cfg
+
+
+# each model task (considered_tasks name) belongs to one user-facing group
+_TASK_GROUP = {
+    "Nuclei": "nuclei",
+    "Nuclei#TYPE": "nuclei",
+    "Gland": "gland",
+    "Gland#TYPE": "gland",
+    "Lumen": "lumen",
+    "Patch-Class": "patch",
+}
+_TARGET_ALIASES = {
+    "tissue-type": "patch", "tissue_type": "patch", "tissuetype": "patch",
+    "patch-class": "patch", "patchclass": "patch",
+}
+_VALID_TARGETS = {"nuclei", "gland", "lumen", "patch"}
+
+
+def expand_targets(targets_str: str, available: List[str]) -> List[str]:
+    """Resolve a --targets string to a subset of ``available`` considered_tasks.
+
+    Dependencies: gland and patch are interlocked; lumen pulls gland + patch;
+    nuclei is independent. Order follows ``available`` (kept consistent between
+    the model build and the per-head prediction order).
+    """
+    tokens = {t.strip().lower() for t in targets_str.split(",") if t.strip()}
+    if not tokens or "all" in tokens:
+        return list(available)
+
+    groups = {_TARGET_ALIASES.get(t, t) for t in tokens}
+    unknown = groups - _VALID_TARGETS
+    if unknown:
+        raise SystemExit(
+            f"error: unknown --targets {sorted(unknown)}; "
+            f"choose from {sorted(_VALID_TARGETS)} or 'all'"
+        )
+    # dependency expansion
+    if "lumen" in groups:
+        groups |= {"gland", "patch"}
+    if groups & {"gland", "patch"}:  # interlocked
+        groups |= {"gland", "patch"}
+
+    selected = [t for t in available if _TASK_GROUP.get(t) in groups]
+    if not selected:
+        raise SystemExit("error: --targets selected no computable head")
+    return selected
 
 
 def discover_slides(cfg: WSIRunConfig) -> tuple[list, list]:
@@ -197,6 +251,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     checkpoint_path = os.path.join(cfg.model, "weights.tar")
     with open(os.path.join(cfg.model, "settings.yml")) as fptr:
         run_paramset = yaml.full_load(fptr)
+
+    # restrict the model to the selected heads (and their dependencies). This
+    # single list drives both the decoder build and the per-head processing, so
+    # unselected heads are neither computed nor stored.
+    all_tasks = run_paramset["model_kwargs"]["considered_tasks"]
+    selected_tasks = expand_targets(cfg.targets, all_tasks)
+    run_paramset["model_kwargs"]["considered_tasks"] = selected_tasks
+    print(f"Computing heads: {selected_tasks}")
 
     run_args = {
         "nr_inference_workers": cfg.nr_inference_workers,

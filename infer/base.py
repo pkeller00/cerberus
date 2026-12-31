@@ -42,7 +42,16 @@ class InferManager(object):
             saved_state_dict = {
                 ".".join(k.split(".")[1:]): v for k, v in saved_state_dict.items()
             }
-        net.load_state_dict(saved_state_dict, strict=True)
+        # strict=False so a subset model (built from a reduced considered_tasks,
+        # e.g. nuclei-only) can load the full checkpoint: the decoders that were
+        # not built show up as unexpected keys and are ignored. Guard the real
+        # danger - a built layer with no weights in the checkpoint.
+        load_result = net.load_state_dict(saved_state_dict, strict=False)
+        if load_result.missing_keys:
+            raise RuntimeError(
+                "Checkpoint is missing weights for selected heads: "
+                f"{load_result.missing_keys}"
+            )
         net = torch.nn.DataParallel(net)
         net = net.to("cuda")
 

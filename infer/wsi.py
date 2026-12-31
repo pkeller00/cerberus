@@ -167,6 +167,17 @@ def _init_worker_child(lock_):
     global lock
     lock = lock_
 
+# model task name (considered_tasks / decoder) -> its output head/canvas name
+_CONSIDERED_TO_HEAD = {
+    "Nuclei": "Nuclei-INST",
+    "Nuclei#TYPE": "Nuclei-TYPE",
+    "Gland": "Gland-INST",
+    "Gland#TYPE": "Gland-TYPE",
+    "Lumen": "Lumen-INST",
+    "Patch-Class": "Patch-Class",
+}
+
+
 def get_postproc_info(decoder_info):
     # get the postproc functions used for each task
 
@@ -611,15 +622,18 @@ class InferManager(base.InferManager):
         # are stored float16, TYPE/Patch-Class as uint8 class ids, and the
         # low-frequency gland/lumen/patch-class heads are stored downsampled.
         # Nuclei stay full resolution so detection is unaffected.
-        fx_list = [v["resolution"] for v in ioconfig.output_resolutions]
+        # Only the selected heads are computed/stored. head_names is derived
+        # from the active considered_tasks (in that order, so it stays aligned
+        # with the per-sample prediction order out of infer_step).
         head_names = [
-            "Nuclei-INST", "Nuclei-TYPE", "Gland-INST",
-            "Gland-TYPE", "Lumen-INST", "Patch-Class",
+            _CONSIDERED_TO_HEAD[t]
+            for t in self.model_args["considered_tasks"]
+            if t in _CONSIDERED_TO_HEAD
         ]
         canvas_store = CanvasStore(
             self.cache_path, self.wsi_proc_shape, default_specs(head_names)
         )
-        cache_raw_paths = [canvas_store.path(idx) for idx, _ in enumerate(fx_list)]
+        cache_raw_paths = [canvas_store.path(idx) for idx in range(len(head_names))]
 
         # * retrieve patch placement
         mask_reader = VirtualWSIReader(wsi_mask, mode="bool")
@@ -676,7 +690,7 @@ class InferManager(base.InferManager):
             patch_predictions = [list(v.values()) for v in patch_predictions]
             patch_locations = [np.squeeze(v) for v in patch_locations]
             # place each head's patch outputs into its compact canvas
-            for idx, _ in enumerate(fx_list):
+            for idx in range(len(head_names)):
                 head_predictions = [v[idx] for v in patch_predictions]
                 canvas_store.place(idx, head_predictions, patch_locations)
 
@@ -691,7 +705,14 @@ class InferManager(base.InferManager):
         wsi_inst_info = {}
 
         start = time.perf_counter()
-        tile_info_sets = self._get_tile_info(self.wsi_proc_shape[::-1], ioconfig_pp)
+        # only build tiles (hence run the loop) when nuclei is a selected head;
+        # otherwise the loop below is a no-op over an empty list.
+        nuclei_selected = "Nuclei-INST" in head_names
+        tile_info_sets = (
+            self._get_tile_info(self.wsi_proc_shape[::-1], ioconfig_pp)
+            if nuclei_selected
+            else []
+        )
         nuclei_inst_info = {}
         for set_idx, (set_bounds, set_flags) in enumerate(tile_info_sets):
             futures = []
@@ -730,14 +751,15 @@ class InferManager(base.InferManager):
                 has_workers=self._postproc_workers is not None,
             )
 
-        wsi_inst_info["Nuclei"] = nuclei_inst_info
+        if nuclei_selected:
+            wsi_inst_info["Nuclei"] = nuclei_inst_info
         end = time.perf_counter()
         self.logger.info("Nuclei Post Proc Time: {0}".format(end - start))
 
         # * ==== Post processing Tissue Region Classification
 
         start = time.perf_counter()
-        if "Patch-Class" in self.model_args["decoder_kwargs"].keys():
+        if "Patch-Class" in head_names:
             # Patch-Class is already stored downsampled; read it as-is instead
             # of materialising a full-res map and resizing it down.
             map_idx = head_names.index("Patch-Class")
@@ -761,11 +783,18 @@ class InferManager(base.InferManager):
 
         # * ==== Post processing Gland and Lumen
         start = time.perf_counter()
-        # get labelled mask
-        self.wsi_mask_lab = ndi_label(wsi_mask)[0]
-        tissue_info_list = self._get_tissue_info()
-
-        target_list = ["gland", "lumen"]
+        # gland / lumen per selection (lumen implies gland via dependency rules)
+        target_list = [
+            t for t in ["gland", "lumen"]
+            if (t.capitalize() + "-INST") in head_names
+        ]
+        # build the tissue-region list (and labelled mask) only if needed;
+        # otherwise the loop below is a no-op over an empty list.
+        if target_list:
+            self.wsi_mask_lab = ndi_label(wsi_mask)[0]
+            tissue_info_list = self._get_tissue_info()
+        else:
+            tissue_info_list = []
         gland_inst_info = {}
         lumen_inst_info = {}
         for idx, tissue_info in enumerate(tissue_info_list):
@@ -877,11 +906,13 @@ class InferManager(base.InferManager):
                         lumen_inst_info[inst_uid] = inst_info
                         wsi_inst_info[tissue_code] = lumen_inst_info
 
-        sys.stdout.write(
-            "\rPost Proc Gland & Lumen (%d/%d)" % (idx + 1, len(tissue_info_list))
-        )
-        print()
-        
+        if tissue_info_list:
+            sys.stdout.write(
+                "\rPost Proc Gland & Lumen (%d/%d)"
+                % (len(tissue_info_list), len(tissue_info_list))
+            )
+            print()
+
         output_path = "%s/dat/%s" % (output_dir, wsi_basename)
 
         # add resolution information
